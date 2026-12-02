@@ -8,9 +8,21 @@ the same as pressing the real key.
 
 Needs:
   Python 3 + PyGObject + GTK 3   (already on a stock Bazzite)
-  Write access to /dev/uinput    (input group or a udev rule)
+  Write access to /dev/uinput    (input group or a udev rule; if it is missing
+                                  or not writable, OSKewl shows the commands
+                                  that fix it)
   Nothing to pip install. uinput is driven with fcntl/struct, and sound goes
-  through whichever of pw-play / paplay / aplay is installed.
+  through whichever of pw-play / paplay / aplay (or canberra-gtk-play / sox /
+  ffplay) is installed. Sound is optional.
+
+Command line:
+  --x11      run through X11 / XWayland even on a Wayland session
+  --wayland  stay a native Wayland client
+  On a Wayland session OSKewl uses XWayland by default when it is there,
+  because a native Wayland window can't stay on top, refuse focus or be moved.
+  If there is no X server it quietly falls back to native Wayland.
+
+Steam Deck: works in Desktop Mode (KDE Plasma, X11 by default). Not in Game Mode.
 
 The layout is the Windows OSK (Esc on the number row, Del/Home/PgUp etc. on
 the right, arrows by the space bar) plus its own keys:
@@ -36,8 +48,10 @@ can be renamed in the [labels] section of the settings file. The Options
 dialog lists every key that can be renamed (Options -> Key labels).
 
 Known problems:
-  - Wayland: GTK can't keep a window on top, stop it taking focus or move it,
-    so Mv Up / Mv Dn / Dock do nothing there. Use X11 or a layer-shell build.
+  - Native Wayland: GTK can't keep a window on top, stop it from taking focus or
+    move it, so Mv Up / Mv Dn / Dock do nothing there. That's why XWayland is
+    used by default (see above). XWayland can look soft on fractionally scaled
+    GNOME screens.
   - uinput sends scancodes, so what gets typed follows the xkb layout. The
     legends assume US ANSI.
 """
@@ -54,12 +68,71 @@ import subprocess
 import sys
 import wave
 
-import gi
+USAGE = """usage: oskewl.py [--x11 | --wayland]
+  --x11      run through X11 / XWayland even on a Wayland session
+  --wayland  stay a native Wayland client
+"""
 
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-from gi.repository import Gtk, Gdk, GLib, Pango  # noqa: E402
-try:                                              # Should be there, but don't die without it
+
+def _use_xwayland():
+    # Chooses the GDK backend. This has to happen before GTK is imported.
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(USAGE)
+        sys.exit(0)
+    want = None
+    for flag in ("--x11", "--wayland"):
+        while flag in sys.argv:
+            sys.argv.remove(flag)
+            want = flag[2:]
+    if want == "wayland" or os.environ.get("OSKEWL_REEXEC"):
+        return False
+    if want != "x11":
+        wayland = (os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+                   or bool(os.environ.get("WAYLAND_DISPLAY")))
+        if os.environ.get("GDK_BACKEND") or not (wayland and os.environ.get("DISPLAY")):
+            return False                 # The user chose, or there is no XWayland
+    os.environ["GDK_BACKEND"] = "x11,wayland"    # Tries X first, then Wayland
+    return True
+
+
+_FORCED_X11 = _use_xwayland()
+_ARGV = list(sys.argv)
+
+
+def _retry_native():
+    # If forcing X11 left us with no display, start over and let GTK pick.
+    if _FORCED_X11 and not os.environ.get("OSKEWL_REEXEC"):
+        env = dict(os.environ, OSKEWL_REEXEC="1")
+        env.pop("GDK_BACKEND", None)
+        try:
+            os.execve(sys.executable, [sys.executable] + _ARGV, env)
+        except OSError:
+            pass
+
+
+_gtk_error = None
+try:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib, Pango  # noqa: E402
+except (ImportError, ValueError, RuntimeError) as _e:
+    _gtk_error = _e
+if _gtk_error is not None or Gdk.Display.get_default() is None:
+    _retry_native()
+    if _gtk_error is None:
+        sys.exit("OSKewl could not open a display. Start it from inside a "
+                 "desktop session (on a Steam Deck: Desktop Mode).")
+    sys.exit("OSKewl needs Python 3 with PyGObject and GTK 3 (%s).\n"
+             "Usually already installed. If not, install them with your "
+             "package manager:\n"
+             "  Fedora / Bazzite : python3-gobject gtk3\n"
+             "  Debian / Ubuntu  : python3-gi gir1.2-gtk-3.0\n"
+             "  Arch / SteamOS   : python-gobject gtk3  (SteamOS: run "
+             "'sudo steamos-readonly disable' first; a SteamOS update removes "
+             "it again)" % _gtk_error)
+try:                                            # Should be there, but don't die without it
     gi.require_version("GdkPixbuf", "2.0")
     from gi.repository import GdkPixbuf           # noqa: E402
 except (ValueError, ImportError):
@@ -113,11 +186,63 @@ EV_SYN, EV_KEY = 0, 1
 BUS_VIRTUAL = 0x06
 
 
+UINPUT_PATHS = ("/dev/uinput", "/dev/input/uinput", "/dev/misc/uinput")
+UDEV_RULE = 'KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"'
+
+
+def _open_uinput():
+    # Some distros put the node somewhere else. Keep the most useful error.
+    err = None
+    for path in UINPUT_PATHS:
+        try:
+            return os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if err is None or (isinstance(e, PermissionError)
+                               and not isinstance(err, PermissionError)):
+                err = e
+    raise err
+
+
+def is_steamos():
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            return any(ln.strip().strip('"').lower() in ("id=steamos", "id=\"steamos\"")
+                       for ln in f)
+    except OSError:
+        return False
+
+
+def uinput_help(err):
+    # What to tell the user when the virtual keyboard can't be created
+    out = ["Could not set up the virtual keyboard (%s)." % err, ""]
+    if isinstance(err, FileNotFoundError):
+        out += ["The uinput kernel module is not loaded. Load it now with:",
+                "  sudo modprobe uinput",
+                "and keep it loaded after a reboot with:",
+                "  echo uinput | sudo tee /etc/modules-load.d/uinput.conf"]
+    else:
+        out += ["OSKewl needs permission to write to /dev/uinput. One-time fix:",
+                "  echo '%s' | sudo tee /etc/udev/rules.d/99-uinput.rules" % UDEV_RULE,
+                "  sudo usermod -aG input $USER",
+                "  sudo udevadm control --reload-rules && sudo udevadm trigger",
+                "then log out and back in (the group change needs that).",
+                "",
+                "Stopgap until the next reboot (lets any local user inject "
+                "keystrokes, so only for testing):",
+                "  sudo chmod 666 /dev/uinput"]
+    if is_steamos():
+        out += ["",
+                "Steam Deck: run these in Konsole in Desktop Mode. If sudo asks "
+                "for a password you never set, run 'passwd' first. A SteamOS "
+                "update can remove the rule, so repeat it if typing stops working."]
+    return "\n".join(out)
+
+
 class UInput:
     # Virtual keyboard. emit(code, 1) presses a key, emit(code, 0) releases it.
 
     def __init__(self, codes, name="OSKewl"):
-        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        self.fd = _open_uinput()
         try:
             fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
             for code in codes:
@@ -264,7 +389,9 @@ def synth_sound(p, rate=44100):
 
 
 class ClickPlayer:
-    CANDIDATES = (["pw-play"], ["paplay"], ["aplay", "-q"])
+    CANDIDATES = (["pw-play"], ["paplay"], ["aplay", "-q"],
+                  ["canberra-gtk-play", "-f"], ["play", "-q"],
+                  ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"])
 
     def __init__(self):
         self.cmds = [c for c in self.CANDIDATES if shutil.which(c[0])]
@@ -358,7 +485,7 @@ DEFAULTS = {
     "keycap_mode": "slice",   # slice (keep edges, stretch middle) | stretch
     "keycap_slice": 0,        # Edge size in image px for "slice"; 0 = auto
     "keycap_tint_on": False,  # Tint the keys when a keycap image is used and the keys are translucent
-    "keycap_tint": "#000000", # Tint colour
+    "keycap_tint": "#000000", # Tint color
     "title": "OSKewl",   # Title bar text (empty = none)
     "title_px": 13,
     "title_h": 30,            # Title bar height, in px
@@ -448,7 +575,7 @@ def save_config(cfg):
         print("Warning: could not write settings (%s)" % e, file=sys.stderr)
 
 
-# Colour helpers
+# Color helpers
 def hex_rgb(h):
     h = h.lstrip("#")
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
@@ -492,6 +619,15 @@ MOD_TIP = ("Click: next key only · click again quickly: hold · "
 X11_ONLY = ("mvup", "mvdn", "dock")      # These do nothing on Wayland
 
 
+def primary_monitor_size():
+    try:
+        d = Gdk.Display.get_default()
+        g = (d.get_primary_monitor() or d.get_monitor(0)).get_geometry()
+        return g.width, g.height
+    except Exception:
+        return None
+
+
 def is_wayland():
     d = Gdk.Display.get_default()
     name = type(d).__name__ if d is not None else ""
@@ -531,9 +667,14 @@ def _fade_numpad():
 
 
 def _opt_layout():
-    return (_act("options", "Options", "Colours, spacing, font, sound", rs=1),
+    return (_act("options", "Options", "Colors, spacing, font, sound", rs=1),
             _act("layout", "Layout", "Switch between the Windows OSK and the "
                  "standard 104-key layout", rs=1))
+
+
+def _move_pair():
+    return (_act("mvup", "Mv Up", "Move the keyboard up (X11 only)", rs=1),
+            _act("mvdn", "Mv Dn", "Move the keyboard down (X11 only)", rs=1))
 
 
 def _special(kind, name, label, w=4, tip=None):
@@ -600,20 +741,20 @@ def _layout_windows(wayland):
         L.row(2 * i, 0, row, expect=62)
     nav = [
         [_ch("HOME", "Home"), _ch("PAGEUP", "PgUp")],
-        [_ch("END", "End"), _ch("PAGEDOWN", "PgDn"),
-         _act("mvup", "Mv Up", "Move the keyboard up (X11 only)")],
-        [_ch("INSERT", "Insert"), _ch("PAUSE", "Pause"),
-         _act("mvdn", "Mv Dn", "Move the keyboard down (X11 only)")],
+        [_ch("END", "End"), _ch("PAGEDOWN", "PgDn")],
+        [_ch("INSERT", "Insert"), _ch("PAUSE", "Pause")],
         [_ch("SYSRQ", "PrtScn"), _ch("SCROLLLOCK", "ScrLk")],
     ]
     L.spacer(62, 0, 1, 10)
     for i, row in enumerate(nav):
-        L.row(2 * i, 63, row, expect=8 if i in (0, 3) else 12)
+        L.row(2 * i, 63, row, expect=8)
     # The right-hand column is the OSK's own buttons
     _split(L, 0, 71, *_fade_numpad())
+    _split(L, 2, 71, *_move_pair())
+    _split(L, 4, 71, _act("dock", "Dock", "Dock to the bottom of the screen "
+                          "(X11 only)", rs=1),
+           _act("spare", "", "Reserved for a future function", rs=1))
     _split(L, 6, 71, *_opt_layout())
-    L.row(8, 71, [_act("dock", "Dock", "Dock to the bottom of the screen (X11 only)")],
-          expect=4)
     L.spacer(75, 0, 1, 10, "numpad")
     kp = lambda n, b, w=3: _ch(n, b, w=w)          # noqa: E731
     numpad = [
@@ -662,10 +803,11 @@ def _layout_std(wayland):
                   _ch("PAGEDOWN", "PgDn")], expect=12)
     _split(L, 7, 62, *_opt_layout())
     _split(L, 7, 66, *_fade_numpad())
-    L.row(9, 62, [4,
-                  _ch("UP", "↑"),
-                  _act("dock", "Dock", "Dock to the bottom of the screen (X11 only)")],
-          expect=12)
+    # Dock sits under PgDn, in the gap beside the Options / Fade pairs
+    _split(L, 7, 70, _act("dock", "Dock", "Dock to the bottom of the screen "
+                          "(X11 only)", rs=1),
+           _act("spare", "", "Reserved for a future function", rs=1))
+    L.row(9, 62, [4, _ch("UP", "↑")], expect=8)
     L.row(11, 62, [_ch("LEFT", "←"), _ch("DOWN", "↓"), _ch("RIGHT", "→")], expect=12)
     L.spacer(60, 0, 2, 13)
     L.spacer(0, 2, 74, 1)
@@ -757,7 +899,7 @@ def apply_labels(spec, labels):
     return dict(spec, **new) if new else spec
 
 
-# Keycap image scaling. GTK 3 CSS can't do a 9-slice centre, so GdkPixbuf does it
+# Keycap image scaling. GTK 3 CSS can't do a 9-slice center, so GdkPixbuf does it
 def render_keycap(src, w, h, mode, slice_px, unit_h):
     # "stretch" squashes the whole image into w x h.
     # "slice" cuts it into 3x3: the corners and edges keep their shape and only
@@ -795,7 +937,7 @@ class KeyButton:
         base = spec["base"]
         self.is_text = len(base) > 1
         self.dual = bool(spec.get("alt")) and not spec.get("letter")
-        self.half = spec.get("rs") == 1          # Half-height key, small centred text
+        self.half = spec.get("rs") == 1          # Half-height key, small centered text
 
         self.button = Gtk.Button()
         self.button.set_can_focus(False)
@@ -834,7 +976,7 @@ class KeyButton:
         self.alt.set_visible(False)
 
         # Stack, bottom to top: keycap image (optional), tint (hover/pressed
-        # colour over the image), main legend, small legend.
+        # color over the image), main legend, small legend.
         # The cap has to be a windowless widget, so it's an empty Box. My first
         # try was a DrawingArea and it ate the mouse: only the border strip
         # around it still reached the button (no hover or click in the middle
@@ -931,7 +1073,11 @@ class OSKewl(Gtk.Window):
         self.set_focus_on_map(False)
         self.set_can_focus(False)
         self.set_accept_focus(False)
-        self.set_default_size(self.cfg["width"], self.cfg["height"])
+        w, h = self.cfg["width"], self.cfg["height"]
+        mon = primary_monitor_size()
+        if mon:                          # Never open bigger than the screen
+            w, h = min(w, mon[0]), min(h, mon[1])
+        self.set_default_size(w, h)
         self.set_default_icon_name("preferences-desktop-keyboard")
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
@@ -1395,7 +1541,7 @@ class OSKewl(Gtk.Window):
         return False
 
     def on_touch(self, widget, event):
-        # A cancelled touch sends neither "released" nor leave-notify, and the
+        # A canceled touch sends neither "released" nor leave-notify, and the
         # key stays lit forever, so count it as a release.
         if event.type in (Gdk.EventType.TOUCH_END, Gdk.EventType.TOUCH_CANCEL):
             self.on_released(widget)
@@ -1473,7 +1619,8 @@ class OSKewl(Gtk.Window):
          "options": self.show_options,
          "fade": self.toggle_fade,
          "numpad": self.toggle_numpad,
-         "layout": self.toggle_layout}[kb.spec["action"]]()
+         "layout": self.toggle_layout,
+         "spare": lambda: None}[kb.spec["action"]]()    # Placeholder, does nothing yet
 
     def set_numpad(self, on):
         if on == self.cfg["numpad"]:
@@ -1648,7 +1795,7 @@ class OSKewl(Gtk.Window):
             "and it simply turns off. 0 = never lock (sticky / off only).")
         add("Double-click time to lock (ms, 0 = never)", lk)
 
-        sect("Colours")
+        sect("Colors")
         add("Background", color("bg"))
         add("Key", color("key"))
         add("Text", color("text"))
@@ -1729,7 +1876,7 @@ class OSKewl(Gtk.Window):
         tint_row.set_tooltip_text(
             "Only has an effect with a keycap image and key opacity below 100%. "
             "The more see-through the keys are, the stronger the tint.")
-        add("Keycap tint colour", tint_row)
+        add("Keycap tint color", tint_row)
         if GdkPixbuf is None:
             add(None, Gtk.Label(xalign=0, label="GdkPixbuf is not available - "
                                 "keycap images are disabled."))
@@ -1932,14 +2079,19 @@ def main():
     try:
         uin = UInput(sorted(set(KEY.values())))
     except OSError as e:
-        msg = ("Could not open /dev/uinput (%s).\n\nOSKewl needs write "
-               "access to /dev/uinput (input group + udev rule)." % e)
+        msg = uinput_help(e)
         print(msg, file=sys.stderr)
-        d = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
-                              buttons=Gtk.ButtonsType.CLOSE,
-                              text="OSKewl is unavailable")
-        d.format_secondary_text(msg)
-        d.run()
+        try:
+            d = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
+                                  buttons=Gtk.ButtonsType.CLOSE,
+                                  text="OSKewl is unavailable")
+            d.format_secondary_text(msg)
+            for child in d.get_message_area().get_children():
+                if isinstance(child, Gtk.Label):
+                    child.set_selectable(True)      # So the commands can be copied
+            d.run()
+        except Exception:
+            pass
         return 1
     win = OSKewl(uin, ClickPlayer())
     win.connect("destroy", win.on_destroy)
