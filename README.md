@@ -126,7 +126,7 @@ X-KDE-Username=
 
 
 
-# Troublehooting
+# Troubleshooting
 Settings are stored in `~/.config/oskewl`, in `settings.conf`
 You can manually edit or delete if something breaks bad enough to prevent you from entering the Options menu.
 
