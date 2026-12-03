@@ -33,7 +33,13 @@ the right, arrows by the space bar) plus its own keys:
   Fade / Numpad          two half-height keys sharing one slot: a see-through
                          toggle, and show/hide the numpad
   Options / Layout       same deal: settings dialog, Windows OSK <-> 104-key
-  Mv Up / Mv Dn / Dock   move the window (X11 only)
+  Mv Up / Mv Dn          move the window (X11 only, hidden on native Wayland)
+  Dock / (blank)         Dock sticks it to the bottom of the screen and
+                         stretches it to the screen width; Click again to
+                         alternate between above the taskbar and the very
+                         bottom; Shift+Dock only docks, keeping the width.
+                         The blank key does nothing yet. Both are hidden
+                         on native Wayland, like Mv Up / Mv Dn
 
 Modifiers (Shift, Ctrl, Alt, Super, Fn):
   click once            sticky: used on the next key, then released
@@ -52,7 +58,7 @@ dialog lists every key that can be renamed (Options -> Key labels).
 
 Known problems:
   - Native Wayland: GTK can't keep a window on top, stop it from taking focus or
-    move it, so Mv Up / Mv Dn / Dock do nothing there. That's why XWayland is
+    move it, so Mv Up / Mv Dn / Dock are hidden there. That's why XWayland is
     used by default (see above). XWayland can look soft on fractionally scaled
     GNOME screens.
   - uinput sends scancodes, so what gets typed follows the xkb layout. The
@@ -641,7 +647,10 @@ def rgba_to_hex(c):
 LAYOUTS = {"windows": "Windows OSK", "standard": "Standard 104-key"}
 MOD_TIP = ("Click: next key only · click again quickly: hold · "
            "click again: release")
-X11_ONLY = ("mvup", "mvdn", "dock")      # These do nothing on Wayland
+DOCK_TIP = ("Dock to the bottom of the screen and fill its width (X11 only). "
+            "Click again to switch between above the taskbar and the very "
+            "bottom. Shift + click: dock without changing the width")
+X11_ONLY = ("mvup", "mvdn", "dock", "spare")   # Hidden on native Wayland: no window moving there
 
 
 def primary_monitor_size():
@@ -776,8 +785,7 @@ def _layout_windows(wayland):
     # The right-hand column is the OSK's own buttons
     _split(L, 0, 71, *_fade_numpad())
     _split(L, 2, 71, *_move_pair())
-    _split(L, 4, 71, _act("dock", "Dock", "Dock to the bottom of the screen "
-                          "(X11 only)", rs=1),
+    _split(L, 4, 71, _act("dock", "Dock", DOCK_TIP, rs=1),
            _act("spare", "", "Reserved for a future function", rs=1))
     _split(L, 6, 71, *_opt_layout())
     L.spacer(75, 0, 1, 10, "numpad")
@@ -829,8 +837,7 @@ def _layout_std(wayland):
     _split(L, 7, 62, *_opt_layout())
     _split(L, 7, 66, *_fade_numpad())
     # Dock sits under PgDn, in the gap beside the Options / Fade pairs
-    _split(L, 7, 70, _act("dock", "Dock", "Dock to the bottom of the screen "
-                          "(X11 only)", rs=1),
+    _split(L, 7, 70, _act("dock", "Dock", DOCK_TIP, rs=1),
            _act("spare", "", "Reserved for a future function", rs=1))
     L.row(9, 62, [4, _ch("UP", "↑")], expect=8)
     L.row(11, 62, [_ch("LEFT", "←"), _ch("DOWN", "↓"), _ch("RIGHT", "→")], expect=12)
@@ -1076,6 +1083,8 @@ class OSKewl(Gtk.Window):
         self.caps_on = False
         self.num_on = False
         self.faded = False
+        self._dock_low = False             # Next Dock click goes to the very bottom
+        self._dock_id, self._dock_tries = None, 0
         self._leds_ignore_till = 0.0
         self._px = (22, 14, 13)                     # Main / text / alt legend px
         self._css_queued = False
@@ -1715,13 +1724,74 @@ class OSKewl(Gtk.Window):
             pass
 
     def dock(self):
+        # Moves to the bottom of the screen and stretches to its full width.
+        # With Shift (the on-screen one, or a real Shift key) it only moves.
+        shift = any(self.state[c] for c in SHIFT_CODES)
         try:
-            mon = Gdk.Display.get_default().get_monitor_at_window(self.get_window())
-            geo = mon.get_workarea()
-            w, h = self.get_size()
-            self.move(geo.x + (geo.width - w) // 2, geo.y + geo.height - h)
+            shift = shift or bool(Gtk.get_current_event_state()[1]
+                                  & Gdk.ModifierType.SHIFT_MASK)
         except Exception:
             pass
+        used = False
+        for c in SHIFT_CODES:                 # A sticky Shift is used up by this click
+            if self.state[c] == 1:
+                self.state[c] = 0
+                used = True
+        if used:
+            self.refresh()
+        try:
+            mon = Gdk.Display.get_default().get_monitor_at_window(self.get_window())
+            geo = mon.get_workarea()          # Screen minus panels / taskbars
+            full = mon.get_geometry()         # The whole monitor
+            w, h = self.get_size()
+            # Each click alternates: above the taskbar, then the very bottom of
+            # the screen, then above the taskbar again, and so on
+            bottom = (full.y + full.height) if self._dock_low else (geo.y + geo.height)
+            self._dock_low = not self._dock_low
+            if self.is_maximized():
+                self.unmaximize()
+            if not shift and w != geo.width:
+                self.resize(geo.width, h)
+            # First guess. Where the window really ends up depends on the window
+            # manager and on GTK's drop shadow, which changes with the window's
+            # state, so _dock_fix() measures it and nudges it into place.
+            self.move(geo.x if not shift else geo.x + (geo.width - w) // 2, bottom - h)
+            self._dock_tries = 3
+            if self._dock_id:
+                GLib.source_remove(self._dock_id)
+            self._dock_id = GLib.timeout_add(150, self._dock_fix, geo, bottom, not shift)
+        except Exception:
+            pass
+
+    def _vis_rect(self):
+        # (left, bottom, width) of the visible keyboard in screen coordinates,
+        # measured from the key area rather than calculated from the window size
+        try:
+            res = self.get_window().get_origin()
+            pt = self.area.translate_coordinates(self, 0, 0)
+            a = self.area.get_allocation()
+            return res[-2] + pt[0], res[-1] + pt[1] + a.height, a.width
+        except Exception:
+            return None
+
+    def _dock_fix(self, geo, bottom, stretch):
+        r = self._vis_rect()
+        if r is None:
+            self._dock_id = None
+            return False
+        left = geo.x if stretch else geo.x + (geo.width - r[2]) // 2
+        dx, dy = left - r[0], bottom - r[1]
+        self._dock_tries -= 1
+        if (abs(dx) > 1 or abs(dy) > 1) and abs(dx) < 150 and abs(dy) < 150:
+            try:
+                x, y = self.get_position()
+                self.move(x + dx, y + dy)
+            except Exception:
+                pass
+            if self._dock_tries > 0:
+                return True                 # Check again shortly
+        self._dock_id = None
+        return False
 
     # Options
     def _set(self, key, value):
