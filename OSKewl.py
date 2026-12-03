@@ -47,7 +47,9 @@ the right, arrows by the space bar) plus its own keys:
                          native Wayland, like Mv Up / Mv Dn
   Chars                  a scrollable map of every character in the keyboard's
                          font; click one to type it (see Options -> Character
-                         map for how non-ASCII characters are sent)
+                         map for how non-ASCII characters are sent). Hover for
+                         its name; Search finds characters by name, typed on
+                         this keyboard
 
 Modifiers (Shift, Ctrl, Alt, Super, Fn):
   click once            sticky: used on the next key, then released
@@ -1241,6 +1243,20 @@ def glyph_text(cp):
     return ch, False
 
 
+def char_name(cp):
+    ch = chr(cp)
+    name = unicodedata.name(ch, "")
+    if not name:
+        name = "PRIVATE USE CHARACTER" if unicodedata.category(ch) == "Co" else "(no name)"
+    return name
+
+
+def char_info(cp):
+    # What the hover line and tooltip show, e.g. "U+1F600   GRINNING FACE   (UTF-8: F0 9F 98 80)"
+    utf8 = " ".join("%02X" % b for b in chr(cp).encode("utf-8"))
+    return "U+%04X   %s   (UTF-8: %s)" % (cp, char_name(cp), utf8)
+
+
 # The Chars window: a scrollable grid of every character the font has a glyph for.
 # Only one screenful of keys exists. Scrolling just changes which characters they
 # show, so a font with 50,000 glyphs costs no more than one with 200.
@@ -1258,7 +1274,11 @@ class CharMap(Gtk.Window):
         super().__init__(title="Characters", name="toplevel")
         self.app = app
         n = CM_COLS * CM_ROWS
-        self.chars = []                         # Code points, ascending
+        self.chars = []                         # Code points the font has, ascending
+        self.names = []                         # Their lowercase Unicode names, same order
+        self.view = self.chars                  # What is shown: all of them, or the search results
+        self.query = ""
+        self.searching = False
         self.cps = [None] * n                   # What each key shows right now
         self._small = [False] * n
         self._cov = None
@@ -1316,6 +1336,8 @@ class CharMap(Gtk.Window):
         for i in range(n):
             b, lab = self._button("", "cm-glyph")
             b.connect("clicked", self.on_pick, i)
+            b.connect("enter-notify-event", self.on_enter, i)
+            b.connect("leave-notify-event", lambda _w, _e: self._show_info(None))
             self.grid.attach(b, i % CM_COLS, i // CM_COLS, 1, 1)
             self.btns.append(b)
             self.labels.append(lab)
@@ -1324,6 +1346,41 @@ class CharMap(Gtk.Window):
         self.bar = Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL,
                                  adjustment=self.adj)
         mid.pack_start(self.bar, False, False, 0)
+
+        # Name of the key under the pointer (tooltips can't be relied on in a
+        # window that never has focus)
+        self.info = Gtk.Label(xalign=0)
+        self.info.set_name("cminfo")
+        self.info.set_ellipsize(Pango.EllipsizeMode.END)
+        self.info.set_margin_start(6)
+        self.info.set_margin_end(6)
+        outer.pack_start(self.info, False, False, 0)
+
+        # Search row. The box can't take keyboard focus (nothing in this window
+        # can), so while Search is on, the OSK's own keys are routed into it.
+        sbar = Gtk.Box()
+        sbar.set_name("grid")
+        for side in ("start", "end"):
+            getattr(sbar, "set_margin_" + side)(4)
+        self._search_btn, _l = self._button("Search", "key-half")
+        self._search_btn.set_tooltip_text(
+            "Find characters by name (the font's characters only). While Search "
+            "is on, the keys you press on this keyboard go into the box instead "
+            "of the other app. Note: you may NEED to use this on-screen keyboard "
+            "to type in the search box, because a physical keyboard may not "
+            "reach it. Enter or Search again finishes, Esc clears")
+        self._search_btn.connect("clicked", lambda _w: self.set_searching(not self.searching))
+        self.entry = Gtk.Entry()
+        self.entry.set_editable(False)
+        self.entry.set_can_focus(False)
+        self.entry.connect("button-press-event", lambda _w, _e: self.set_searching(True))
+        clear, _l = self._button("Clear", "key-half")
+        clear.connect("clicked", lambda _w: self.set_query(""))
+        sbar.pack_start(self._search_btn, False, False, 0)
+        sbar.pack_start(self.entry, True, True, 0)
+        sbar.pack_start(clear, False, False, 0)
+        outer.pack_start(sbar, False, False, 0)
+        self.set_searching(False)
 
         # Font bar: step through every installed font (or scroll the mouse wheel
         # over the name) and the map changes right away
@@ -1386,12 +1443,14 @@ class CharMap(Gtk.Window):
     def _begin_scan(self):
         cached = self.app._cm_cache.get(self._font)
         if cached is not None:                  # Seen this font already: instant
-            self.chars, self._scan_pos = cached, CM_SCAN_LIMIT
-            self._update_range()
-            self._fill()
+            self.chars, self.names = cached
+            self._scan_pos = CM_SCAN_LIMIT
+            self.view = self.chars
+            self._refilter()
             self._apply_want()
             return
-        self.chars, self._scan_pos, self._cov = [], 0x20, None
+        self.chars, self.names, self._cov = [], [], None
+        self.view, self._scan_pos = self.chars, 0x20
         try:
             desc = Pango.FontDescription.from_string(self._font)
             font = self.get_pango_context().load_font(desc)
@@ -1403,24 +1462,27 @@ class CharMap(Gtk.Window):
 
     def _scan_chunk(self):
         end = min(self._scan_pos + 16384, CM_SCAN_LIMIT)
-        out, cov, cat = self.chars, self._cov, unicodedata.category
+        out, names, cov = self.chars, self.names, self._cov
+        cat, uname = unicodedata.category, unicodedata.name
         if cov is not None:
             get, none = cov.get, Pango.CoverageLevel.NONE
         for cp in range(self._scan_pos, end):
             if cov is not None and get(cp) == none:
                 continue
-            if cat(chr(cp)) not in CM_SKIP:
+            ch = chr(cp)
+            if cat(ch) not in CM_SKIP:
                 out.append(cp)
+                names.append(uname(ch, "").lower())
         self._scan_pos = end
-        self._update_range()
-        self._fill()
+        if end >= CM_SCAN_LIMIT:
+            self._scan_id = None                # So the hover line stops saying "reading"
+        self._refilter()
         self._apply_want()
         if end >= CM_SCAN_LIMIT:
             cache = self.app._cm_cache
-            cache[self._font] = self.chars
+            cache[self._font] = (self.chars, self.names)
             while len(cache) > 8:               # Keep the last few fonts
                 cache.pop(next(iter(cache)))
-            self._scan_id = None
             return False
         return True
 
@@ -1441,8 +1503,8 @@ class CharMap(Gtk.Window):
             GLib.source_remove(self._scan_id)
             self._scan_id = None
         first = int(self.adj.get_value()) * CM_COLS
-        if first < len(self.chars):
-            self._want_cp = self.chars[first]
+        if first < len(self.view):
+            self._want_cp = self.view[first]
         self._font = font
         self.cps = [None] * len(self.cps)
         for btn, lab in zip(self.btns, self.labels):
@@ -1532,16 +1594,17 @@ class CharMap(Gtk.Window):
         dlg.show()
 
     def _update_range(self):
-        rows = -(-len(self.chars) // CM_COLS)
+        rows = -(-len(self.view) // CM_COLS)
         self.adj.set_upper(max(rows, CM_ROWS))
+        self._scroll_to(self.adj.get_value())   # Keep the position inside the new range
 
     # Showing them
     def _fill(self):
         first = int(self.adj.get_value()) * CM_COLS
-        n = len(self.chars)
+        n = len(self.view)
         for i, (b, lab) in enumerate(zip(self.btns, self.labels)):
             idx = first + i
-            cp = self.chars[idx] if idx < n else None
+            cp = self.view[idx] if idx < n else None
             if cp == self.cps[i]:
                 continue
             self.cps[i] = cp
@@ -1558,10 +1621,76 @@ class CharMap(Gtk.Window):
                 ctx.add_class("key-half" if small else "cm-glyph")
                 ctx.remove_class("cm-glyph" if small else "key-half")
             b.set_sensitive(True)
-            b.set_tooltip_text("U+%04X  %s" % (cp, unicodedata.name(chr(cp), "")))
+            b.set_tooltip_text(char_info(cp))
+
+    # Searching by name
+    def _refilter(self):
+        q = self.query.strip().lower()
+        if not q:
+            self.view = self.chars
+        else:
+            hexq = q[2:].strip() if q.startswith(("u+", "0x")) else None
+            words = q.split()
+            if hexq is not None:                # "u+1f60" finds code points by hex
+                self.view = [cp for cp in self.chars if ("%x" % cp).startswith(hexq)]
+            else:                               # Every word has to be in the name
+                self.view = [cp for cp, nm in zip(self.chars, self.names)
+                             if all(w in nm for w in words)]
+        self._update_range()
+        self._fill()
+        self._show_info(None)
+
+    def set_query(self, q):
+        self.query = q
+        self.entry.set_text(q)
+        self.adj.set_value(0)
+        self._refilter()
+
+    def set_searching(self, on):
+        self.searching = on
+        ctx = self._search_btn.get_style_context()
+        (ctx.add_class if on else ctx.remove_class)("latched")
+        self.entry.set_placeholder_text(
+            "Use the on-screen keys to type a name, e.g. smile or arrow" if on
+            else "Click Search, then use the on-screen keys (name, or u+1F60 for a code)")
+
+    def search_key(self, kb):
+        # Called for every typing key of the main keyboard while Search is on.
+        # True = used here, so it is not typed into the other app.
+        s = kb.spec
+        code = s["code"]
+        text = kb._shown[0] if kb._shown else ""
+        if code == KEY["BACKSPACE"]:
+            self.set_query(self.query[:-1])
+        elif code in (KEY["ENTER"], KEY["KPENTER"]):
+            self.set_searching(False)
+        elif code == KEY["ESC"]:
+            self.set_query("")
+            self.set_searching(False)
+        elif code == KEY["SPACE"]:
+            self.set_query(self.query + " ")
+        elif s["kind"] == "char" and len(text) == 1 and 32 < ord(text) < 127:
+            self.set_query(self.query + text)
+        else:
+            return False
+        return True
+
+    def on_enter(self, _btn, _ev, i):
+        if self.cps[i] is not None:
+            self._show_info(self.cps[i])
+        return False
+
+    def _show_info(self, cp):
+        if cp is not None:
+            self.info.set_text(char_info(cp))
+            return
+        q, n = self.query.strip(), len(self.view)
+        text = ('%d characters match "%s"' % (n, q) if q
+                else "%d characters in this font" % n)
+        self.info.set_text(text + ("   (reading the font...)" if self._scan_id else ""))
 
     def jump(self, cp):
-        idx = bisect.bisect_left(self.chars, cp)
+        idx = bisect.bisect_left(self.view, cp)
         self._scroll_to(idx // CM_COLS)
 
     def _scroll_to(self, row):
@@ -1605,6 +1734,7 @@ class CharMap(Gtk.Window):
         css = ('#grid button.key label.cm-glyph { font-size: %dpx; font-family: '
                '"%s"; font-weight: %d; font-style: %s; }'
                % (self._px or 16, fam, int(desc.get_weight()), style))
+        css += " #cminfo { color: %s; font-size: 12px; }" % self.app.cfg["text"]
         try:
             self.provider.load_from_data(css.encode("utf-8"))
         except GLib.GError as e:
@@ -2056,6 +2186,8 @@ class OSKewl(Gtk.Window):
             print("CSS error: %s" % e.message, file=sys.stderr)
         self._apply_cap_opacity()
         self.area.queue_draw()          # The bg image has to be redrawn too
+        if self._cm is not None:
+            self._cm._apply_css()
 
     def _schedule_css(self):
         if not self._css_queued:
@@ -2182,6 +2314,14 @@ class OSKewl(Gtk.Window):
         return False
 
     def type_key(self, kb):
+        cm = self._cm
+        if cm is not None and cm.searching and cm.search_key(kb):
+            self._repeat_code = None             # The key went into the search box
+            for m in list(self.state):
+                if self.state[m] == 1:
+                    self.state[m] = 0
+            self.refresh()
+            return
         code = kb.spec["code"]
         fn = kb.spec.get("fn")
         if fn and self.state["fn"]:
@@ -2196,6 +2336,8 @@ class OSKewl(Gtk.Window):
 
     def _start_repeat(self):
         self._rep_delay_id = None
+        if self._repeat_code is None:
+            return False
         self._rep_id = GLib.timeout_add(100, self._repeat_tick)
         return False
 
