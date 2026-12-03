@@ -34,12 +34,14 @@ the right, arrows by the space bar) plus its own keys:
                          toggle, and show/hide the numpad
   Options / Layout       same deal: settings dialog, Windows OSK <-> 104-key
   Mv Up / Mv Dn          move the window (X11 only, hidden on native Wayland)
-  Dock / (blank)         Dock sticks it to the bottom of the screen and
-                         stretches it to the screen width; Click again to
-                         alternate between above the taskbar and the very
-                         bottom; Shift+Dock only docks, keeping the width.
-                         The blank key does nothing yet. Both are hidden
-                         on native Wayland, like Mv Up / Mv Dn
+  Dock                   sticks it to the bottom of the screen and stretches
+                         it to the screen width; click again to alternate
+                         between above the taskbar and the very bottom;
+                         Shift+Dock only docks, keeping the width. Hidden on
+                         native Wayland, like Mv Up / Mv Dn
+  Chars                  a scrollable map of every character in the keyboard's
+                         font; click one to type it (see Options -> Character
+                         map for how non-ASCII characters are sent)
 
 Modifiers (Shift, Ctrl, Alt, Super, Fn):
   click once            sticky: used on the next key, then released
@@ -64,6 +66,7 @@ Known problems:
   - uinput sends scancodes, so what gets typed follows the xkb layout. The
     legends assume US ANSI.
 """
+import bisect
 import configparser
 import fcntl
 import glob
@@ -75,6 +78,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import unicodedata
 import wave
 
 USAGE = """usage: oskewl.py [--x11 | --wayland]
@@ -522,6 +526,10 @@ DEFAULTS = {
     "title_h": 30,            # Title bar height, in px
     "width": 1100,
     "height": 340,
+    "char_method": "paste",    # How non-ASCII characters from the Chars map are typed
+    "map_w": 760,             # Size of the Chars window
+    "map_h": 400,
+    "map_font": "",           # Font of the Chars window; empty = same as the legends
 }
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -578,6 +586,10 @@ def load_config():
     cfg["title_h"] = max(18, min(60, cfg["title_h"]))
     cfg["width"] = max(300, cfg["width"])
     cfg["height"] = max(150, cfg["height"])
+    if cfg["char_method"] not in ("paste", "termpaste", "unicode"):
+        cfg["char_method"] = "paste"
+    cfg["map_w"] = max(300, cfg["map_w"])
+    cfg["map_h"] = max(200, cfg["map_h"])
     return cfg
 
 
@@ -650,7 +662,9 @@ MOD_TIP = ("Click: next key only · click again quickly: hold · "
 DOCK_TIP = ("Dock to the bottom of the screen and fill its width (X11 only). "
             "Click again to switch between above the taskbar and the very "
             "bottom. Shift + click: dock without changing the width")
-X11_ONLY = ("mvup", "mvdn", "dock", "spare")   # Hidden on native Wayland: no window moving there
+X11_ONLY = ("mvup", "mvdn", "dock")      # Hidden on native Wayland: no window moving there
+CHARS_TIP = ("Open a map of every character in the keyboard's font. Click a "
+             "character to type it")
 
 
 def primary_monitor_size():
@@ -786,7 +800,7 @@ def _layout_windows(wayland):
     _split(L, 0, 71, *_fade_numpad())
     _split(L, 2, 71, *_move_pair())
     _split(L, 4, 71, _act("dock", "Dock", DOCK_TIP, rs=1),
-           _act("spare", "", "Reserved for a future function", rs=1))
+           _act("charmap", "Chars", CHARS_TIP, rs=1))
     _split(L, 6, 71, *_opt_layout())
     L.spacer(75, 0, 1, 10, "numpad")
     kp = lambda n, b, w=3: _ch(n, b, w=w)          # noqa: E731
@@ -838,7 +852,7 @@ def _layout_std(wayland):
     _split(L, 7, 66, *_fade_numpad())
     # Dock sits under PgDn, in the gap beside the Options / Fade pairs
     _split(L, 7, 70, _act("dock", "Dock", DOCK_TIP, rs=1),
-           _act("spare", "", "Reserved for a future function", rs=1))
+           _act("charmap", "Chars", CHARS_TIP, rs=1))
     L.row(9, 62, [4, _ch("UP", "↑")], expect=8)
     L.row(11, 62, [_ch("LEFT", "←"), _ch("DOWN", "↓"), _ch("RIGHT", "→")], expect=12)
     L.spacer(60, 0, 2, 13)
@@ -1069,6 +1083,434 @@ class KeyButton:
                 self._classes.discard(name)
 
 
+# Typing a single character
+_ASCII = None
+
+
+def ascii_key(ch):
+    # (keycode, needs_shift) for a printable ASCII character on a US keyboard,
+    # or None. Those are sent as ordinary key presses.
+    global _ASCII
+    if _ASCII is None:
+        t = {" ": (KEY["SPACE"], False)}
+        for name, base, alt in _numrow():
+            t[base] = (KEY[name], False)
+            t[alt] = (KEY[name], True)
+        for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            t[c.lower()] = (KEY[c], False)
+            t[c] = (KEY[c], True)
+        for name, base, alt in (("LEFTBRACE", "[", "{"), ("RIGHTBRACE", "]", "}"),
+                                ("BACKSLASH", "\\", "|"), ("SEMICOLON", ";", ":"),
+                                ("APOSTROPHE", "'", '"'), ("COMMA", ",", "<"),
+                                ("DOT", ".", ">"), ("SLASH", "/", "?")):
+            t[base] = (KEY[name], False)
+            t[alt] = (KEY[name], True)
+        _ASCII = t
+    return _ASCII.get(ch)
+
+
+def hex_key(d):
+    return KEY[d] if d.isdigit() else KEY[d.upper()]
+
+
+def glyph_text(cp):
+    # (text for the key, True if it should be drawn small). Combining marks get
+    # a dotted circle to sit on, and invisible characters show their code.
+    ch = chr(cp)
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Me", "Mc"):
+        return "◌" + ch, False
+    if cat in ("Zs", "Cf", "Zl", "Zp"):
+        return "%X" % cp, True
+    return ch, False
+
+
+# The Chars window: a scrollable grid of every character the font has a glyph for.
+# Only one screenful of keys exists. Scrolling just changes which characters they
+# show, so a font with 50,000 glyphs costs no more than one with 200.
+CM_COLS, CM_ROWS = 16, 8
+CM_SCAN_LIMIT = 0x30000         # Planes 0-2: everything with real glyphs
+CM_SKIP = ("Cc", "Cs", "Cn")    # Controls, surrogates, unassigned
+CM_JUMPS = (("Basic", 0x20), ("Latin", 0xC0), ("Greek", 0x370), ("Cyrillic", 0x400),
+            ("Arrows", 0x2190), ("Math", 0x2200), ("Boxes", 0x2500),
+            ("Shapes", 0x25A0), ("Symbols", 0x2600), ("Dingbats", 0x2700),
+            ("Kana", 0x3040), ("CJK", 0x4E00), ("Emoji", 0x1F300))
+
+
+class CharMap(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(title="Characters", name="toplevel")
+        self.app = app
+        n = CM_COLS * CM_ROWS
+        self.chars = []                         # Code points, ascending
+        self.cps = [None] * n                   # What each key shows right now
+        self._small = [False] * n
+        self._cov = None
+        self._scan_pos = 0x20
+        self._scan_id = self._css_id = None
+        self._px = 0
+        self._font = self._effective_font()
+        self._want_cp = None                    # Top character to return to after a font change
+        self._fams = None                       # Installed font families, sorted
+        self._chooser = None
+        self._screen = self.get_screen()
+
+        self.set_keep_above(True)
+        self.set_focus_on_map(False)
+        self.set_can_focus(False)
+        self.set_accept_focus(False)           # So clicks type into the other app
+        w, h = app.cfg["map_w"], app.cfg["map_h"]
+        mon = primary_monitor_size()
+        if mon:
+            w, h = min(w, mon[0]), min(h, mon[1])
+        self.set_default_size(w, h)
+        visual = self._screen.get_rgba_visual()
+        if visual is not None and self._screen.is_composited():
+            self.set_visual(visual)
+        self.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        header.set_decoration_layout(":close")
+        header.set_title("Characters")
+        self.set_titlebar(header)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.set_name("kbarea")
+        self.add(outer)
+        jumps = Gtk.Box()
+        jumps.set_name("grid")
+        for side in ("start", "end", "top"):
+            getattr(jumps, "set_margin_" + side)(4)
+        for text, cp in CM_JUMPS:
+            b, _lab = self._button(text, "key-half")
+            b.connect("clicked", lambda _w, cp=cp: self.jump(cp))
+            jumps.pack_start(b, True, True, 0)
+        outer.pack_start(jumps, False, False, 0)
+
+        mid = Gtk.Box()
+        outer.pack_start(mid, True, True, 0)
+        self.grid = Gtk.Grid()
+        self.grid.set_name("grid")
+        self.grid.set_row_homogeneous(True)
+        self.grid.set_column_homogeneous(True)
+        for side in ("start", "end", "top", "bottom"):
+            getattr(self.grid, "set_margin_" + side)(4)
+        self.btns, self.labels = [], []
+        for i in range(n):
+            b, lab = self._button("", "cm-glyph")
+            b.connect("clicked", self.on_pick, i)
+            self.grid.attach(b, i % CM_COLS, i // CM_COLS, 1, 1)
+            self.btns.append(b)
+            self.labels.append(lab)
+        mid.pack_start(self.grid, True, True, 0)
+        self.adj = Gtk.Adjustment.new(0, 0, CM_ROWS, 1, CM_ROWS - 1, CM_ROWS)
+        self.bar = Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL,
+                                 adjustment=self.adj)
+        mid.pack_start(self.bar, False, False, 0)
+
+        # Font bar: step through every installed font (or scroll the mouse wheel
+        # over the name) and the map changes right away
+        fbar = Gtk.Box()
+        fbar.set_name("grid")
+        for side in ("start", "end", "bottom"):
+            getattr(fbar, "set_margin_" + side)(4)
+        prev, _l = self._button("\u25c0", "key-half")
+        prev.set_tooltip_text("Previous font")
+        prev.connect("clicked", lambda _w: self.step_font(-1))
+        nxt, _l = self._button("\u25b6", "key-half")
+        nxt.set_tooltip_text("Next font")
+        nxt.connect("clicked", lambda _w: self.step_font(1))
+        self._name_btn, self._name_lab = self._button("", "key-half")
+        self._name_btn.set_tooltip_text(
+            "Click to choose a font from a list. Scroll the mouse wheel here to "
+            "step through the fonts")
+        self._name_btn.add_events(Gdk.EventMask.SCROLL_MASK
+                                  | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self._name_btn.connect("clicked", self.choose_font)
+        self._name_btn.connect("scroll-event", self.on_name_scroll)
+        same, _l = self._button("Keys font", "key-half")
+        same.set_tooltip_text("Use the same font as the keyboard's legends")
+        same.connect("clicked", lambda _w: self.set_map_font(""))
+        fbar.pack_start(prev, False, False, 0)
+        fbar.pack_start(self._name_btn, True, True, 0)
+        fbar.pack_start(nxt, False, False, 0)
+        fbar.pack_start(same, False, False, 0)
+        outer.pack_start(fbar, False, False, 0)
+        self._update_font_label()
+
+        self.provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            self._screen, self.provider, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.adj.connect("value-changed", lambda _a: self._fill())
+        self.grid.connect("size-allocate", self.on_grid_alloc)
+        self.connect("scroll-event", self.on_scroll)
+        self.connect("configure-event", self.on_configure)
+        self.connect("destroy", self._on_destroy)
+        self._begin_scan()
+
+    def _button(self, text, label_class):
+        # Looks like a key on the main keyboard (same CSS)
+        b = Gtk.Button()
+        b.set_can_focus(False)
+        b.get_style_context().add_class("key")
+        lab = Gtk.Label(label=text)
+        lab.set_ellipsize(Pango.EllipsizeMode.END)
+        lab.get_style_context().add_class(label_class)
+        b.add(lab)
+        # Same touch clean-up as the main keys
+        b.connect("button-release-event", self.app.on_button_event)
+        b.connect("touch-event", self.app.on_touch)
+        return b, lab
+
+    # Which characters the font has
+    def _effective_font(self):
+        return self.app.cfg["map_font"] or self.app.cfg["font"]
+
+    def _begin_scan(self):
+        cached = self.app._cm_cache.get(self._font)
+        if cached is not None:                  # Seen this font already: instant
+            self.chars, self._scan_pos = cached, CM_SCAN_LIMIT
+            self._update_range()
+            self._fill()
+            self._apply_want()
+            return
+        self.chars, self._scan_pos, self._cov = [], 0x20, None
+        try:
+            desc = Pango.FontDescription.from_string(self._font)
+            font = self.get_pango_context().load_font(desc)
+            self._cov = font.get_coverage(Pango.Language.get_default())
+        except Exception as e:
+            print("Warning: cannot read the font's coverage (%s); the character "
+                  "map lists every assigned character instead" % e, file=sys.stderr)
+        self._scan_id = GLib.idle_add(self._scan_chunk)
+
+    def _scan_chunk(self):
+        end = min(self._scan_pos + 16384, CM_SCAN_LIMIT)
+        out, cov, cat = self.chars, self._cov, unicodedata.category
+        if cov is not None:
+            get, none = cov.get, Pango.CoverageLevel.NONE
+        for cp in range(self._scan_pos, end):
+            if cov is not None and get(cp) == none:
+                continue
+            if cat(chr(cp)) not in CM_SKIP:
+                out.append(cp)
+        self._scan_pos = end
+        self._update_range()
+        self._fill()
+        self._apply_want()
+        if end >= CM_SCAN_LIMIT:
+            cache = self.app._cm_cache
+            cache[self._font] = self.chars
+            while len(cache) > 8:               # Keep the last few fonts
+                cache.pop(next(iter(cache)))
+            self._scan_id = None
+            return False
+        return True
+
+    def _apply_want(self):
+        # After a font change, go back to the same part of the map once the scan
+        # has got that far
+        cp = self._want_cp
+        if cp is not None and self._scan_pos > cp:
+            self._want_cp = None
+            self.jump(cp)
+
+    def rescan(self):
+        # The font changed (does nothing if it is the same one)
+        font = self._effective_font()
+        if font == self._font:
+            return
+        if self._scan_id:
+            GLib.source_remove(self._scan_id)
+            self._scan_id = None
+        first = int(self.adj.get_value()) * CM_COLS
+        if first < len(self.chars):
+            self._want_cp = self.chars[first]
+        self._font = font
+        self.cps = [None] * len(self.cps)
+        for btn, lab in zip(self.btns, self.labels):
+            lab.set_text("")
+            btn.set_sensitive(False)
+        self._begin_scan()
+
+    # Choosing the font
+    def _family(self):
+        desc = Pango.FontDescription.from_string(self._font)
+        return (desc.get_family() or "Sans").split(",")[0].strip()
+
+    def _update_font_label(self):
+        fam = self._family()
+        self._name_lab.set_text(fam if self.app.cfg["map_font"]
+                                else fam + "  (keyboard font)")
+
+    def refresh_font(self):
+        # The setting changed somewhere else (Options, reset to defaults)
+        self._update_font_label()
+        self.rescan()
+        self._apply_css()
+
+    def set_map_font(self, font):
+        self.app.cfg["map_font"] = font
+        self.refresh_font()
+
+    def _families(self):
+        if self._fams is None:
+            try:
+                self._fams = sorted((f.get_name() for f in
+                                     self.get_pango_context().list_families()),
+                                    key=str.lower)
+            except Exception:
+                self._fams = []
+        return self._fams
+
+    def step_font(self, d):
+        fams = self._families()
+        if not fams:
+            return
+        low = [f.lower() for f in fams]
+        cur = self._family().lower()
+        i = low.index(cur) if cur in low else (-1 if d > 0 else 0)
+        self.set_map_font(fams[(i + d) % len(fams)])
+
+    def on_name_scroll(self, _w, ev):
+        d = ev.direction
+        if d == Gdk.ScrollDirection.UP:
+            self.step_font(-1)
+        elif d == Gdk.ScrollDirection.DOWN:
+            self.step_font(1)
+        elif d == Gdk.ScrollDirection.SMOOTH:
+            dy = ev.get_scroll_deltas()[-1]
+            if dy:
+                self.step_font(1 if dy > 0 else -1)
+        else:
+            return False
+        return True
+
+    def choose_font(self, _w=None):
+        # The list updates the map as you move through it. Close or Cancel puts
+        # the old font back. Unlike this window the dialog takes focus, so the
+        # keyboard can type into its search box.
+        if self._chooser is not None:
+            self._chooser.present()
+            return
+        before = self.app.cfg["map_font"]
+        dlg = Gtk.FontChooserDialog(title="Character map font", transient_for=self)
+        dlg.set_font(self._font)
+        dlg.set_default_size(420, 480)
+
+        def on_font(d, _param):
+            f = d.get_font()
+            if f:
+                self.set_map_font(f)
+
+        def on_response(d, resp):
+            if resp != Gtk.ResponseType.OK:
+                self.set_map_font(before)
+            d.destroy()
+
+        dlg.connect("notify::font", on_font)
+        dlg.connect("response", on_response)
+        dlg.connect("destroy", lambda _d: setattr(self, "_chooser", None))
+        self._chooser = dlg
+        dlg.show()
+
+    def _update_range(self):
+        rows = -(-len(self.chars) // CM_COLS)
+        self.adj.set_upper(max(rows, CM_ROWS))
+
+    # Showing them
+    def _fill(self):
+        first = int(self.adj.get_value()) * CM_COLS
+        n = len(self.chars)
+        for i, (b, lab) in enumerate(zip(self.btns, self.labels)):
+            idx = first + i
+            cp = self.chars[idx] if idx < n else None
+            if cp == self.cps[i]:
+                continue
+            self.cps[i] = cp
+            if cp is None:
+                lab.set_text("")
+                b.set_sensitive(False)
+                b.set_tooltip_text(None)
+                continue
+            text, small = glyph_text(cp)
+            lab.set_text(text)
+            if small != self._small[i]:
+                self._small[i] = small
+                ctx = lab.get_style_context()
+                ctx.add_class("key-half" if small else "cm-glyph")
+                ctx.remove_class("cm-glyph" if small else "key-half")
+            b.set_sensitive(True)
+            b.set_tooltip_text("U+%04X  %s" % (cp, unicodedata.name(chr(cp), "")))
+
+    def jump(self, cp):
+        idx = bisect.bisect_left(self.chars, cp)
+        self._scroll_to(idx // CM_COLS)
+
+    def _scroll_to(self, row):
+        a = self.adj
+        a.set_value(max(0, min(row, a.get_upper() - a.get_page_size())))
+
+    def on_scroll(self, _w, ev):
+        d = ev.direction
+        if d == Gdk.ScrollDirection.UP:
+            step = -3
+        elif d == Gdk.ScrollDirection.DOWN:
+            step = 3
+        elif d == Gdk.ScrollDirection.SMOOTH:
+            step = ev.get_scroll_deltas()[-1] * 3
+        else:
+            return False
+        self._scroll_to(self.adj.get_value() + step)
+        return True
+
+    def on_pick(self, _btn, i):
+        cp = self.cps[i]
+        if cp is not None:
+            self.app.play()
+            self.app.type_char(cp)
+
+    # Sizes
+    def on_grid_alloc(self, _grid, alloc):
+        cell = min(alloc.width / CM_COLS, alloc.height / CM_ROWS)
+        px = max(9, int(cell * 0.45 * self.app.cfg["font_scale"] / 100.0))
+        if px != self._px:
+            self._px = px
+            if not self._css_id:
+                self._css_id = GLib.idle_add(self._apply_css)
+
+    def _apply_css(self):
+        self._css_id = None
+        desc = Pango.FontDescription.from_string(self._font)
+        fam = (desc.get_family() or "Sans").split(",")[0]
+        fam = re.sub(r'["\\;{}]', "", fam).strip() or "Sans"
+        style = "normal" if desc.get_style() == Pango.Style.NORMAL else "italic"
+        css = ('#grid button.key label.cm-glyph { font-size: %dpx; font-family: '
+               '"%s"; font-weight: %d; font-style: %s; }'
+               % (self._px or 16, fam, int(desc.get_weight()), style))
+        try:
+            self.provider.load_from_data(css.encode("utf-8"))
+        except GLib.GError as e:
+            print("CSS error: %s" % e.message, file=sys.stderr)
+        return False
+
+    def on_configure(self, _w, _ev):
+        self.app.cfg["map_w"], self.app.cfg["map_h"] = self.get_size()
+        return False
+
+    def _on_destroy(self, _w):
+        for attr in ("_scan_id", "_css_id"):
+            src = getattr(self, attr)
+            if src:
+                GLib.source_remove(src)
+                setattr(self, attr, None)
+        Gtk.StyleContext.remove_provider_for_screen(self._screen, self.provider)
+        if self._chooser is not None:
+            self._chooser.destroy()
+        self.app._cm = None
+
+
 # Main window
 class OSKewl(Gtk.Window):
     def __init__(self, uin, player):
@@ -1085,6 +1527,7 @@ class OSKewl(Gtk.Window):
         self.faded = False
         self._dock_low = False             # Next Dock click goes to the very bottom
         self._dock_id, self._dock_tries = None, 0
+        self._cm, self._cm_cache = None, {}             # Chars window, glyph lists by font
         self._leds_ignore_till = 0.0
         self._px = (22, 14, 13)                     # Main / text / alt legend px
         self._css_queued = False
@@ -1694,7 +2137,7 @@ class OSKewl(Gtk.Window):
          "fade": self.toggle_fade,
          "numpad": self.toggle_numpad,
          "layout": self.toggle_layout,
-         "spare": lambda: None}[kb.spec["action"]]()    # Placeholder, does nothing yet
+         "charmap": self.toggle_charmap}[kb.spec["action"]]()
 
     def set_numpad(self, on):
         if on == self.cfg["numpad"]:
@@ -1704,6 +2147,43 @@ class OSKewl(Gtk.Window):
         if self._numpad_chk is not None:
             self._numpad_chk.set_active(on)
         save_config(self.cfg)
+
+    def toggle_charmap(self):
+        if self._cm is not None:
+            self._cm.destroy()
+            return
+        self._cm = CharMap(self)
+        try:                                     # Open just above the keyboard
+            x, y = self.get_position()
+            self._cm.move(x, max(0, y - self._cm.get_default_size()[1] - 40))
+        except Exception:
+            pass
+        self._cm.show_all()
+
+    # Typing a character that has no key of its own
+    def type_char(self, cp):
+        ch = chr(cp)
+        hit = ascii_key(ch)
+        if hit:                                  # Plain ASCII: just press the keys
+            self.uin.tap(hit[0], [KEY["LEFTSHIFT"]] if hit[1] else [])
+            return
+        method = self.cfg["char_method"]
+        if method == "unicode":                  # Ctrl+Shift+U, hex digits, space
+            steps = [(KEY["U"], [KEY["LEFTCTRL"], KEY["LEFTSHIFT"]])]
+            steps += [(hex_key(d), []) for d in "%x" % cp]
+            steps.append((KEY["SPACE"], []))
+            GLib.timeout_add(15, self._run_steps, steps)
+        else:                                    # Put it on the clipboard and paste
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(ch, -1)
+            mods = [KEY["LEFTCTRL"]]
+            if method == "termpaste":
+                mods.append(KEY["LEFTSHIFT"])
+            GLib.timeout_add(60, self._run_steps, [(KEY["V"], mods)])
+
+    def _run_steps(self, steps):
+        code, mods = steps.pop(0)
+        self.uin.tap(code, mods)
+        return bool(steps)
 
     def toggle_numpad(self):
         self.set_numpad(not self.cfg["numpad"])
@@ -1801,6 +2281,8 @@ class OSKewl(Gtk.Window):
             self.queue_resize()
         if key == "glyph_case":
             self.refresh()
+        if key == "font" and self._cm is not None:
+            self._cm.refresh_font()
         if key == "title":
             self._apply_title()
         if key == "bg_image":
@@ -1921,6 +2403,21 @@ class OSKewl(Gtk.Window):
         fb.connect("font-set", lambda w: self._set("font", w.get_font()))
         add("Legend font", fb)
         add("Legend size (%)", spin("font_scale", 50, 200, 5))
+
+        sect("Character map (the Chars key)")
+        add("Typing non-ASCII characters", make_combo("char_method", [
+            ("paste", "Paste with Ctrl+V (most apps)"),
+            ("termpaste", "Paste with Ctrl+Shift+V (terminals)"),
+            ("unicode", "Unicode entry: Ctrl+Shift+U + hex (GTK / IBus apps)")]))
+        cm_note = Gtk.Label(xalign=0)
+        cm_note.set_line_wrap(True)
+        cm_note.set_max_width_chars(80)
+        cm_note.set_markup(
+            "<small>Plain ASCII characters are typed as ordinary key presses. "
+            "The paste methods replace whatever is on the clipboard. Unicode "
+            "entry leaves the clipboard alone but only works in apps that "
+            "support it.</small>")
+        add(None, cm_note)
 
         sect("Modifier keys (Shift, Ctrl, Alt, ⊞, Fn)")
         lk = spin("lock_ms", 0, 3000, 50)
@@ -2189,7 +2686,7 @@ class OSKewl(Gtk.Window):
 
         def on_response(d, resp):
             if resp == Gtk.ResponseType.REJECT:
-                keep = {k: self.cfg[k] for k in ("width", "height", "labels")}
+                keep = {k: self.cfg[k] for k in ("width", "height", "map_w", "map_h", "labels")}
                 self.cfg = dict(DEFAULTS)
                 self.cfg.update(keep)
                 self._apply_title()
@@ -2197,6 +2694,8 @@ class OSKewl(Gtk.Window):
                 self._load_keycap()
                 self.rebuild_layout()
                 self.apply_css()
+                if self._cm is not None:
+                    self._cm.refresh_font()
                 save_config(self.cfg)
                 d.destroy()
                 GLib.idle_add(self.show_options)
@@ -2217,6 +2716,8 @@ class OSKewl(Gtk.Window):
     # Shutdown
     def on_destroy(self, *_):
         self._cancel_repeat()
+        if self._cm is not None:
+            self._cm.destroy()
         for m in MOD_CODES:                  # Don't leave a key stuck down
             if self.state[m] == 2:
                 self.uin.emit(m, 0)
