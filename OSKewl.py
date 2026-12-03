@@ -14,6 +14,9 @@ Needs:
   Nothing to pip install. uinput is driven with fcntl/struct, and sound goes
   through whichever of pw-play / paplay / aplay (or canberra-gtk-play / sox /
   ffplay) is installed. Sound is optional.
+  Background and keycap images also need pycairo + PyGObject's cairo support
+  (Debian / Ubuntu: python3-gi-cairo). Without it those two features switch
+  themselves off and everything else works.
 
 Command line:
   --x11      run through X11 / XWayland even on a Wayland session
@@ -137,6 +140,28 @@ try:                                            # Should be there, but don't die
     from gi.repository import GdkPixbuf           # noqa: E402
 except (ValueError, ImportError):
     GdkPixbuf = None
+
+
+def cairo_ok():
+    # The two image features paint with a cairo context in a "draw" handler. That
+    # needs pycairo plus PyGObject's cairo support, which some distros ship as
+    # separate packages (Debian / Ubuntu: python3-gi-cairo). Without them every
+    # redraw raises "Couldn't find foreign struct converter for 'cairo.Context'".
+    try:
+        import cairo
+        Gdk.cairo_set_source_rgba(
+            cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)), Gdk.RGBA())
+        return True
+    except (ImportError, TypeError):
+        return False
+    except Exception:           # Can't tell, so don't switch the images off
+        return True
+
+
+HAVE_CAIRO = cairo_ok()
+NO_CAIRO_MSG = ("Warning: background / keycap images are switched off because "
+                "pycairo or PyGObject's cairo support is missing (Debian / "
+                "Ubuntu: python3-gi-cairo). Everything else works.")
 
 CONFIG_DIR = os.path.expanduser("~/.config/oskewl")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "settings.conf")
@@ -1107,7 +1132,8 @@ class OSKewl(Gtk.Window):
         self.area.pack_start(self.grid, True, True, 0)
         # Our handler runs before the Box's own draw, so the image goes down
         # first and the keys get painted over it.
-        self.area.connect("draw", self._on_bg_draw)
+        if HAVE_CAIRO:
+            self.area.connect("draw", self._on_bg_draw)
         self.add(self.area)
         self._bg_src, self._bg_cache = None, None
         self._load_bg()
@@ -1140,8 +1166,12 @@ class OSKewl(Gtk.Window):
                 b.connect("pressed", self.on_pressed)
                 b.connect("released", self.on_released)
                 b.connect("leave-notify-event", self.on_released)
-                b.connect("touch-event", self.on_touch)
-            kb.cap.connect("draw", self._on_cap_draw)
+            # Every key, the OSK's own buttons too, needs this: GTK never sends
+            # a "leave" after a touch, so the key would stay highlighted
+            b.connect("button-release-event", self.on_button_event)
+            b.connect("touch-event", self.on_touch)
+            if HAVE_CAIRO:
+                kb.cap.connect("draw", self._on_cap_draw)
             kb.set_cap_active(self._cap_src is not None)
             self.grid.attach(b, col, row, cs, rs)
             if group == "numpad":
@@ -1161,7 +1191,9 @@ class OSKewl(Gtk.Window):
     def _load_bg(self):
         self._bg_src, self._bg_cache = None, None
         path = self.cfg["bg_image"]
-        if GdkPixbuf is not None and path and os.path.isfile(path):
+        if path and not HAVE_CAIRO:
+            print(NO_CAIRO_MSG, file=sys.stderr)
+        elif GdkPixbuf is not None and path and os.path.isfile(path):
             try:
                 self._bg_src = GdkPixbuf.Pixbuf.new_from_file(path)
             except GLib.GError as e:
@@ -1209,6 +1241,9 @@ class OSKewl(Gtk.Window):
     def _load_keycap(self):
         self._cap_src, self._cap_cache = None, {}
         path = self.cfg["keycap_image"]
+        if path and not HAVE_CAIRO:
+            print(NO_CAIRO_MSG, file=sys.stderr)
+            return
         if GdkPixbuf is None or not path or not os.path.isfile(path):
             return
         try:
@@ -1540,12 +1575,42 @@ class OSKewl(Gtk.Window):
             kb.set_classes(pressed=False)
         return False
 
+    @staticmethod
+    def _is_touch(event):
+        try:
+            dev = event.get_source_device()
+            return dev is not None and dev.get_source() == Gdk.InputSource.TOUCHSCREEN
+        except Exception:
+            return False
+
+    def _unstick(self, widget):
+        # Back to the plain look. Only used after a touch: a mouse still gets a
+        # normal hover highlight.
+        kb = self.btn_map.get(widget)
+        if kb is not None:
+            kb.set_classes(pressed=False)
+        widget.unset_state_flags(Gtk.StateFlags.PRELIGHT | Gtk.StateFlags.ACTIVE)
+        return False
+
+    def _unstick_soon(self, widget):
+        # GTK sets the hover state again while it finishes handling the release,
+        # so clear it afterwards: once the event is done, and once more shortly
+        # after in case a late synthesized crossing event sets it again.
+        GLib.idle_add(self._unstick, widget)
+        GLib.timeout_add(80, self._unstick, widget)
+
+    def on_button_event(self, widget, event):
+        if self._is_touch(event):
+            self._unstick_soon(widget)
+        return False
+
     def on_touch(self, widget, event):
-        # A canceled touch sends neither "released" nor leave-notify, and the
-        # key stays lit forever, so count it as a release.
+        # A touch never "leaves" the key, so GTK keeps it in the hover state
+        # until a real mouse crosses it. A canceled touch sends neither
+        # "released" nor leave-notify, so count that as a release as well.
         if event.type in (Gdk.EventType.TOUCH_END, Gdk.EventType.TOUCH_CANCEL):
-            self.on_released(widget)
-            widget.set_state_flags(Gtk.StateFlags.NORMAL, True)
+            self._cancel_repeat()
+            self._unstick_soon(widget)
         return False
 
     def type_key(self, kb):
@@ -1856,16 +1921,23 @@ class OSKewl(Gtk.Window):
             box.pack_start(clr, False, False, 0)
             return box
 
-        add("Background image", image_row("bg_image"))
-        add("Background scaling", make_combo("bg_scale", [
+        img_rows = []                    # Grayed out when images can't be drawn
+
+        def img(widget):
+            img_rows.append(widget)
+            return widget
+
+        add("Background image", img(image_row("bg_image")))
+        add("Background scaling", img(make_combo("bg_scale", [
             ("cover", "Fill (keep proportions, crop)"),
             ("stretch", "Stretch to window"),
-            ("contain", "Fit (keep proportions, letterbox)")]))
-        add("Keycap image", image_row("keycap_image"))
-        add("Keycap scaling", make_combo("keycap_mode", [
+            ("contain", "Fit (keep proportions, letterbox)")])))
+        add("Keycap image", img(image_row("keycap_image")))
+        add("Keycap scaling", img(make_combo("keycap_mode", [
             ("slice", "Keep edges, stretch middle (9-slice)"),
-            ("stretch", "Stretch whole image")]))
-        add("Keycap edge size (image px, 0 = auto)", spin("keycap_slice", 0, 400))
+            ("stretch", "Stretch whole image")])))
+        add("Keycap edge size (image px, 0 = auto)",
+            img(spin("keycap_slice", 0, 400)))
         tint_row = Gtk.Box(spacing=8)
         tint_chk = Gtk.CheckButton(label="Tint keys")
         tint_chk.set_active(self.cfg["keycap_tint_on"])
@@ -1876,10 +1948,20 @@ class OSKewl(Gtk.Window):
         tint_row.set_tooltip_text(
             "Only has an effect with a keycap image and key opacity below 100%. "
             "The more see-through the keys are, the stronger the tint.")
-        add("Keycap tint color", tint_row)
+        add("Keycap tint color", img(tint_row))
         if GdkPixbuf is None:
             add(None, Gtk.Label(xalign=0, label="GdkPixbuf is not available - "
                                 "keycap images are disabled."))
+        elif not HAVE_CAIRO:
+            nc = Gtk.Label(xalign=0)
+            nc.set_line_wrap(True)
+            nc.set_max_width_chars(80)
+            nc.set_text("Images are switched off: pycairo or PyGObject's cairo "
+                        "support is missing (Debian / Ubuntu: python3-gi-cairo).")
+            add(None, nc)
+        if GdkPixbuf is None or not HAVE_CAIRO:
+            for w in img_rows:
+                w.set_sensitive(False)
 
         sect("Title bar")
         ent = Gtk.Entry()
