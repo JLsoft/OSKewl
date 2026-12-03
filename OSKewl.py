@@ -25,6 +25,12 @@ Command line:
   because a native Wayland window can't stay on top, refuse focus or be moved.
   If there is no X server it quietly falls back to native Wayland.
 
+Windows: needs Python with PyGObject + GTK 3 (easiest: MSYS2, see the message
+OSKewl prints if they are missing). Keys are sent with SendInput through ctypes,
+so nothing else to install. Characters from Chars are typed directly. Limits:
+Windows ignores injected keys for programs running as administrator unless OSKewl
+runs as administrator too; click sounds must be .wav files.
+
 Steam Deck: works in Desktop Mode (KDE Plasma, X11 by default). Not in Game Mode.
 
 The layout is the Windows OSK (Esc on the number row, Del/Home/PgUp etc. on
@@ -68,7 +74,10 @@ Known problems:
 """
 import bisect
 import configparser
-import fcntl
+try:
+    import fcntl
+except ImportError:                  # Windows has no fcntl; it types with SendInput
+    fcntl = None
 import glob
 import math
 import os
@@ -142,6 +151,10 @@ if _gtk_error is not None or Gdk.Display.get_default() is None:
              "package manager:\n"
              "  Fedora / Bazzite : python3-gobject gtk3\n"
              "  Debian / Ubuntu  : python3-gi gir1.2-gtk-3.0\n"
+             "  Windows          : install MSYS2 (msys2.org), then in its MINGW64 "
+             "shell: pacman -S mingw-w64-x86_64-python "
+             "mingw-w64-x86_64-python-gobject mingw-w64-x86_64-gtk3, and run "
+             "OSKewl with that Python\n"
              "  Arch / SteamOS   : python-gobject gtk3  (SteamOS: run "
              "'sudo steamos-readonly disable' first; a SteamOS update removes "
              "it again)" % _gtk_error)
@@ -173,7 +186,11 @@ NO_CAIRO_MSG = ("Warning: background / keycap images are switched off because "
                 "pycairo or PyGObject's cairo support is missing (Debian / "
                 "Ubuntu: python3-gi-cairo). Everything else works.")
 
-CONFIG_DIR = os.path.expanduser("~/.config/oskewl")
+if os.name == "nt":
+    CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
+                              "oskewl")
+else:
+    CONFIG_DIR = os.path.expanduser("~/.config/oskewl")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "settings.conf")
 
 # evdev key codes, from linux/input-event-codes.h
@@ -317,9 +334,98 @@ class UInput:
         os.close(self.fd)
 
 
+def _win_structs():
+    import ctypes
+    from ctypes import wintypes
+    ptr = ctypes.c_size_t                      # ULONG_PTR
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ptr)]
+
+    class MOUSEINPUT(ctypes.Structure):        # Only here so the union is the right size
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ptr)]
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                    ("wParamH", wintypes.WORD)]
+
+    class _U(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+    return INPUT
+
+
+class WinInput(UInput):
+    # Windows: the same emit / tap interface, done with SendInput through ctypes.
+    # Keys go in as scancodes, like on Linux, so the Windows keyboard layout decides
+    # what gets typed. Our key codes are Linux ones; for the main block they are
+    # the same numbers as PS/2 scancodes, and these are the ones that need the
+    # "extended" (E0) flag:
+    EXT = {97: 0x1D, 100: 0x38, 96: 0x1C, 98: 0x35, 99: 0x37, 102: 0x47,
+           103: 0x48, 104: 0x49, 105: 0x4B, 106: 0x4D, 107: 0x4F, 108: 0x50,
+           109: 0x51, 110: 0x52, 111: 0x53, 125: 0x5B, 126: 0x5C, 127: 0x5D}
+    VK_ONLY = {69: (0x90, 1), 119: (0x13, 0)}    # NumLock, Pause: sent by virtual key
+
+    def __init__(self, codes=None, name=None):
+        import ctypes
+        self._ct = ctypes
+        self._INPUT = _win_structs()
+        self._send = ctypes.windll.user32.SendInput
+        self._send.argtypes = (ctypes.c_uint, ctypes.POINTER(self._INPUT), ctypes.c_int)
+        self._send.restype = ctypes.c_uint
+        self._warned = False
+
+    def _key(self, vk, scan, flags):
+        inp = self._INPUT(type=1)              # INPUT_KEYBOARD
+        inp.ki.wVk, inp.ki.wScan, inp.ki.dwFlags = vk, scan, flags
+        if not self._send(1, self._ct.byref(inp), self._ct.sizeof(self._INPUT)) \
+                and not self._warned:
+            print("Warning: SendInput failed", file=sys.stderr)
+            self._warned = True
+
+    def emit(self, code, value):
+        up = 0 if value else 2                 # KEYEVENTF_KEYUP
+        if code in self.VK_ONLY:
+            vk, ext = self.VK_ONLY[code]
+            self._key(vk, 0, up | ext)         # 1 = KEYEVENTF_EXTENDEDKEY
+        elif code in self.EXT:
+            self._key(0, self.EXT[code], 8 | 1 | up)    # 8 = KEYEVENTF_SCANCODE
+        else:
+            self._key(0, code, 8 | up)
+
+    def type_unicode(self, cp):
+        # Types any character directly, whatever the keyboard layout is
+        data = chr(cp).encode("utf-16-le")
+        for i in range(0, len(data), 2):
+            unit = data[i] | (data[i + 1] << 8)
+            self._key(0, unit, 4)              # 4 = KEYEVENTF_UNICODE
+            self._key(0, unit, 4 | 2)
+
+    def close(self):
+        pass
+
+
+def make_input(codes):
+    return WinInput(codes) if os.name == "nt" else UInput(codes)
+
+
 def read_led(name):
     # True/False from the keyboard LED ('capslock' / 'numlock'), or None if there
     # is no such LED (then we just keep track ourselves).
+    if os.name == "nt":
+        try:
+            import ctypes
+            vk = 0x14 if name == "capslock" else 0x90
+            return bool(ctypes.windll.user32.GetKeyState(vk) & 1)
+        except Exception:
+            return None
     paths = glob.glob("/sys/class/leds/*::%s/brightness" % name)
     if not paths:
         return None
@@ -430,6 +536,8 @@ class ClickPlayer:
 
     def __init__(self):
         self.cmds = [c for c in self.CANDIDATES if shutil.which(c[0])]
+        if os.name == "nt":              # winsound is part of Python, but wav only
+            self.cmds = [["winsound"]]
         self._procs = []                 # (Popen, start time)
 
     @property
@@ -481,6 +589,14 @@ class ClickPlayer:
             path = self.preset_file(preset)
         if not path:
             return
+        if os.name == "nt":
+            try:
+                import winsound
+                winsound.PlaySound(path, winsound.SND_FILENAME
+                                   | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            except Exception:
+                pass
+            return
         self._reap()
         if len(self._procs) >= 8:        # Don't stack up players while a key is repeating
             return
@@ -526,7 +642,7 @@ DEFAULTS = {
     "title_h": 30,            # Title bar height, in px
     "width": 1100,
     "height": 340,
-    "char_method": "paste",    # How non-ASCII characters from the Chars map are typed
+    "char_method": "unicode" if os.name == "nt" else "paste",   # How non-ASCII characters from the Chars map are typed
     "map_w": 760,             # Size of the Chars window
     "map_h": 400,
     "map_font": "",           # Font of the Chars window; empty = same as the legends
@@ -659,7 +775,7 @@ def rgba_to_hex(c):
 LAYOUTS = {"windows": "Windows OSK", "standard": "Standard 104-key"}
 MOD_TIP = ("Click: next key only · click again quickly: hold · "
            "click again: release")
-DOCK_TIP = ("Dock to the bottom of the screen and fill its width (X11 only). "
+DOCK_TIP = ("Dock to the bottom of the screen and fill its width. "
             "Click again to switch between above the taskbar and the very "
             "bottom. Shift + click: dock without changing the width")
 X11_ONLY = ("mvup", "mvdn", "dock")      # Hidden on native Wayland: no window moving there
@@ -721,8 +837,8 @@ def _opt_layout():
 
 
 def _move_pair():
-    return (_act("mvup", "Mv Up", "Move the keyboard up (X11 only)", rs=1),
-            _act("mvdn", "Mv Dn", "Move the keyboard down (X11 only)", rs=1))
+    return (_act("mvup", "Mv Up", "Move the keyboard up (not on native Wayland)", rs=1),
+            _act("mvdn", "Mv Dn", "Move the keyboard down (not on native Wayland)", rs=1))
 
 
 def _special(kind, name, label, w=4, tip=None):
@@ -2168,7 +2284,9 @@ class OSKewl(Gtk.Window):
             self.uin.tap(hit[0], [KEY["LEFTSHIFT"]] if hit[1] else [])
             return
         method = self.cfg["char_method"]
-        if method == "unicode":                  # Ctrl+Shift+U, hex digits, space
+        if method == "unicode" and hasattr(self.uin, "type_unicode"):
+            self.uin.type_unicode(cp)            # Windows: types it directly
+        elif method == "unicode":                # Ctrl+Shift+U, hex digits, space
             steps = [(KEY["U"], [KEY["LEFTCTRL"], KEY["LEFTSHIFT"]])]
             steps += [(hex_key(d), []) for d in "%x" % cp]
             steps.append((KEY["SPACE"], []))
@@ -2408,15 +2526,18 @@ class OSKewl(Gtk.Window):
         add("Typing non-ASCII characters", make_combo("char_method", [
             ("paste", "Paste with Ctrl+V (most apps)"),
             ("termpaste", "Paste with Ctrl+Shift+V (terminals)"),
-            ("unicode", "Unicode entry: Ctrl+Shift+U + hex (GTK / IBus apps)")]))
+            ("unicode", "Type it directly (any app)" if os.name == "nt" else
+             "Unicode entry: Ctrl+Shift+U + hex (GTK / IBus apps)")]))
         cm_note = Gtk.Label(xalign=0)
         cm_note.set_line_wrap(True)
         cm_note.set_max_width_chars(80)
         cm_note.set_markup(
             "<small>Plain ASCII characters are typed as ordinary key presses. "
-            "The paste methods replace whatever is on the clipboard. Unicode "
-            "entry leaves the clipboard alone but only works in apps that "
-            "support it.</small>")
+            "The paste methods replace whatever is on the clipboard. "
+            + ("Typing it directly leaves the clipboard alone."
+               if os.name == "nt" else
+               "Unicode entry leaves the clipboard alone but only works in apps "
+               "that support it.") + "</small>")
         add(None, cm_note)
 
         sect("Modifier keys (Shift, Ctrl, Alt, ⊞, Fn)")
@@ -2672,7 +2793,7 @@ class OSKewl(Gtk.Window):
             where = ", ".join(LAYOUTS[l] + (" (Fn layer)" if l in e["fn"] else "")
                               for l in defaults)
             if e["x11"]:
-                where += " - X11 only"
+                where += " - hidden on native Wayland"
             kl = Gtk.Label(xalign=0)
             kl.set_markup("<tt>%s</tt>" % GLib.markup_escape_text(kid))
             cur = Gtk.Label(xalign=0)
@@ -2730,7 +2851,7 @@ def main():
     GLib.set_prgname("oskewl")
     GLib.set_application_name("OSKewl")
     try:
-        uin = UInput(sorted(set(KEY.values())))
+        uin = make_input(sorted(set(KEY.values())))
     except OSError as e:
         msg = uinput_help(e)
         print(msg, file=sys.stderr)
