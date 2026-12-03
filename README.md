@@ -23,6 +23,7 @@ So, I could only find VERY FEW virtual keyboards for Linux that I could easily g
 
 # Non-obvious features + little touches
 - While the key glyphs change to follow and reflect the Shift/CapsLock status, there is an option to force letters to always show as Uppercase or Lowercase
+- [Chars] opens up a Character Map/charmap for typing Unicode/multibyte characters from any installed font
 
 
 # Customization!
